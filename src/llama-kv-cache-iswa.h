@@ -90,7 +90,13 @@ public:
     llama_kv_cache * get_base() const;
     llama_kv_cache * get_swa () const;
 
+    // mmproj GPU-swap: offload/restore the composed KV caches to/from host RAM
+    bool offload_to_cpu() override;
+    bool restore_to_gpu() override;
+
 private:
+    const llama_hparams & hparams;
+
     const bool unified;
 
     std::unique_ptr<llama_kv_cache> kv_base;

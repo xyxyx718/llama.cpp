@@ -23,7 +23,9 @@
 #include "speculative.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
-#include "base64.hpp"
+#include "server-gpu-swap.h"
+
+#include "ggml-cpp.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -1075,6 +1077,13 @@ public:
 
     server_decision_context decision;
 
+    // mmproj GPU swap state (keep mmproj on CPU, load to GPU only for image encoding)
+    bool mmproj_gpu_swap = false;
+    bool mmproj_is_on_gpu = false;
+
+    // partial model-layer offload to free VRAM for mmproj during image encoding
+    gpu_swap_manager swap_mgr;
+
     server_queue    queue_tasks;
     server_response queue_results;
 
@@ -1234,6 +1243,72 @@ private:
         return true;
     }
 
+    mtmd_context_params make_mmproj_params(bool use_gpu) const {
+        mtmd_context_params mparams = mtmd_context_params_default();
+        mparams.use_gpu          = use_gpu;
+        mparams.device           = use_gpu ? params_base.mmproj_device : nullptr;
+        mparams.print_timings    = false;
+        mparams.n_threads        = params_base.cpuparams.n_threads;
+        mparams.flash_attn_type  = params_base.flash_attn_type;
+        mparams.warmup           = use_gpu ? params_base.warmup : false; // only warmup when on GPU
+        mparams.image_min_tokens = params_base.image_min_tokens;
+        mparams.image_max_tokens = params_base.image_max_tokens;
+        mparams.batch_max_tokens = params_base.mtmd_batch_max_tokens;
+        mparams.media_marker     = get_media_marker();
+        return mparams;
+    }
+
+    void reload_mmproj(bool use_gpu) {
+        mtmd_free(mctx);
+        mctx = nullptr;
+        auto mparams = make_mmproj_params(use_gpu);
+        mctx = mtmd_init_from_file(params_base.mmproj.path.c_str(), model_tgt, mparams);
+        for (server_slot & slot : slots) {
+            slot.mctx = mctx;
+        }
+    }
+
+    bool mmproj_swap_begin() {
+        if (!mmproj_gpu_swap || mmproj_is_on_gpu) {
+            return true;
+        }
+        SRV_INF("%s", "[mtmd] freeing KV cache VRAM for the image encoder\n");
+        if (!swap_mgr.swap_to_mmproj_gpu(mctx, model_tgt, ctx_tgt)) {
+            SRV_ERR("%s", "[mtmd] failed to offload the KV cache for image encoding\n");
+            return false;
+        }
+
+        reload_mmproj(true);
+        if (!mctx) {
+            SRV_WRN("%s", "[mtmd] failed to load mmproj on GPU; falling back to CPU encoding\n");
+            reload_mmproj(false);
+            swap_mgr.swap_to_model_gpu(mctx, model_tgt, ctx_tgt);
+            mmproj_is_on_gpu = false;
+            return mctx != nullptr;
+        }
+
+        mmproj_is_on_gpu = true;
+        return true;
+    }
+
+    bool mmproj_swap_end() {
+        if (!mmproj_is_on_gpu) {
+            return true;
+        }
+
+        reload_mmproj(false);
+        mmproj_is_on_gpu = false;
+        if (!mctx) {
+            SRV_ERR("%s", "[mtmd] failed to move mmproj back to CPU\n");
+        }
+
+        const bool restored = swap_mgr.swap_to_model_gpu(mctx, model_tgt, ctx_tgt);
+        if (!restored) {
+            SRV_ERR("%s", "[mtmd] failed to restore the KV cache to the GPU\n");
+        }
+        return mctx != nullptr && restored;
+    }
+
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
@@ -1278,16 +1353,9 @@ private:
         std::string & mmproj_path = params_base.mmproj.path;
         mtmd_context_params mparams = mtmd_context_params_default();
         if (has_mmproj) {
-            mparams.use_gpu          = params_base.mmproj_use_gpu;
-            mparams.device           = params_base.mmproj_device;
-            mparams.print_timings    = false;
-            mparams.n_threads        = params_base.cpuparams.n_threads;
-            mparams.flash_attn_type  = params_base.flash_attn_type;
-            mparams.warmup           = params_base.warmup;
-            mparams.image_min_tokens = params_base.image_min_tokens;
-            mparams.image_max_tokens = params_base.image_max_tokens;
-            mparams.batch_max_tokens = params_base.mtmd_batch_max_tokens;
-            mparams.media_marker     = get_media_marker();
+            // keep mmproj on CPU initially when GPU swap is enabled
+            const bool use_gpu = params_base.mmproj_gpu_swap ? false : params_base.mmproj_use_gpu;
+            mparams = make_mmproj_params(use_gpu);
             // progress callback
             mparams.progress_callback           = load_progress_callback;
             mparams.progress_callback_user_data = &load_progress_mmproj;
@@ -1304,7 +1372,8 @@ private:
 
         // optionally fit mmproj memory usage
         // on resume params_base already holds the margin from the first load
-        if (has_mmproj && params_base.fit_params && !is_resume) {
+        // with GPU swap, mmproj is transient and must not reserve model-fit VRAM
+        if (has_mmproj && params_base.fit_params && !is_resume && !params_base.mmproj_gpu_swap) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
@@ -1423,6 +1492,17 @@ private:
                         mparams.image_min_tokens = std::min(mparams.image_min_tokens, n_max);
                     }
                 }
+
+            mmproj_gpu_swap = params_base.mmproj_gpu_swap && !model_dft;
+            if (params_base.mmproj_gpu_swap && model_dft) {
+                SRV_WRN("%s", "[mtmd] GPU swap is disabled while a draft/speculative model is active\n");
+            }
+            if (mmproj_gpu_swap) {
+                SRV_INF("%s", "[mtmd] GPU swap enabled: KV cache moves to RAM only during image encoding\n");
+                swap_mgr.enabled = true;
+                // Free enough VRAM for the ~0.90 GiB BF16 projector, vision
+                // compute buffers, and a safety margin.
+                swap_mgr.target_free_bytes = (size_t)2800 * 1024 * 1024;
             }
 
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
@@ -4381,14 +4461,43 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
 
+                    bool has_mtmd = false;
+
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
-                    if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
+                    const bool use_mixed_mtmd = use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd;
+                    if (use_mixed_mtmd) {
+                        const bool needs_encoder =
+                            slot.prompt.n_tokens() < slot.task->n_tokens() &&
+                            input_tokens.find_next_media_chunk(slot.prompt.n_tokens()).first != nullptr;
+                        if (needs_encoder && !mmproj_swap_begin()) {
+                            send_error(slot, "failed to prepare the image encoder", ERROR_TYPE_SERVER);
+                            slot.release();
+                            return;
+                        }
+
                         if (!add_prompt_mixed(slot)) {
+                            if (mmproj_is_on_gpu) {
+                                mmproj_swap_end();
+                            }
+                            return;
+                        }
+
+                        if (needs_encoder && mmproj_is_on_gpu && !mmproj_swap_end()) {
+                            send_error(slot, "failed to restore the text KV cache", ERROR_TYPE_SERVER);
+                            slot.release();
                             return;
                         }
                     }
 
-                    bool has_mtmd = false;
+                    // Only move the projector and KV cache at an unencoded media token.
+                    const bool needs_encoder =
+                        slot.prompt.n_tokens() < slot.task->n_tokens() &&
+                        input_tokens[slot.prompt.n_tokens()] == LLAMA_TOKEN_NULL;
+                    if (needs_encoder && !mmproj_swap_begin()) {
+                        send_error(slot, "failed to prepare the image encoder", ERROR_TYPE_SERVER);
+                        slot.release();
+                        return;
+                    }
 
                     // check if we should process the mtmd chunk
                     while (true) {
@@ -4413,6 +4522,9 @@ private:
                         });
 
                         if (res != 0) {
+                            if (mmproj_is_on_gpu) {
+                                mmproj_swap_end();
+                            }
                             SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
                             send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
                             slot.release();
@@ -4433,10 +4545,18 @@ private:
                         has_mtmd = true;
                     }
 
+                    if (needs_encoder && mmproj_is_on_gpu && !mmproj_swap_end()) {
+                        send_error(slot, "failed to restore the text KV cache", ERROR_TYPE_SERVER);
+                        slot.release();
+                        return;
+                    }
+
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+                    const int32_t n_before_user = slot.task->params.n_before_user;
+                    const bool n_before_user_known = n_before_user > 0;
 
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
