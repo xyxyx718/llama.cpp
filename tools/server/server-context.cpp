@@ -1189,6 +1189,10 @@ private:
         ctx_tgt = nullptr;
         model_tgt = nullptr;
 
+        for (server_slot & slot : slots) {
+            slot.mbatch.reset();
+            slot.mctx = nullptr;
+        }
         mtmd_free(mctx);
         mctx = nullptr;
     }
@@ -1259,6 +1263,11 @@ private:
     }
 
     void reload_mmproj(bool use_gpu) {
+        // An mtmd batch is tied to the context that created it.
+        for (server_slot & slot : slots) {
+            slot.mbatch.reset();
+            slot.mctx = nullptr;
+        }
         mtmd_free(mctx);
         mctx = nullptr;
         auto mparams = make_mmproj_params(use_gpu);
