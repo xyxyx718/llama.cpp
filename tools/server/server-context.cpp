@@ -1492,6 +1492,7 @@ private:
                         mparams.image_min_tokens = std::min(mparams.image_min_tokens, n_max);
                     }
                 }
+            }
 
             mmproj_gpu_swap = params_base.mmproj_gpu_swap && !model_dft;
             if (params_base.mmproj_gpu_swap && model_dft) {
@@ -4555,8 +4556,6 @@ private:
                     const auto last_user_pos = spans.last_user_message_pos();
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
-                    const int32_t n_before_user = slot.task->params.n_before_user;
-                    const bool n_before_user_known = n_before_user > 0;
 
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {

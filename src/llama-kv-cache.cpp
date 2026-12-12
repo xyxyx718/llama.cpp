@@ -3282,7 +3282,7 @@ bool llama_kv_cache::offload_to_cpu() {
     }
 
     kv_offload_staging_.clear();
-    kv_offload_staging_.reserve(ctxs_bufs.size());
+    kv_offload_staging_.reserve(ctxs_bufs.bufs.size());
 
     for (auto & kv : ctxs_bufs) {
         ggml_context_ptr & ctx = kv.first;
@@ -3359,14 +3359,14 @@ bool llama_kv_cache::restore_to_gpu() {
         return true;
     }
 
-    if (kv_offload_staging_.size() != ctxs_bufs.size()) {
+    if (kv_offload_staging_.size() != ctxs_bufs.bufs.size()) {
         LLAMA_LOG_ERROR("%s: staging/cache size mismatch, refusing restore\n", __func__);
         return false;
     }
 
-    for (size_t i = 0; i < ctxs_bufs.size(); i++) {
-        ggml_context_ptr & ctx = ctxs_bufs[i].first;
-        ggml_backend_buffer_ptr & buf = ctxs_bufs[i].second;
+    for (size_t i = 0; i < ctxs_bufs.bufs.size(); i++) {
+        ggml_context_ptr & ctx = ctxs_bufs.bufs[i].first;
+        ggml_backend_buffer_ptr & buf = ctxs_bufs.bufs[i].second;
         const kv_offload_staging & s = kv_offload_staging_[i];
 
         if (!buf) {
