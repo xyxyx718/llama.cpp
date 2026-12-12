@@ -1,3 +1,31 @@
+# llama.cpp b12977 · mmproj GPU Swap
+
+[下载 Windows x64 版](https://github.com/xyxyx718/llama.cpp/releases/tag/b12977-mmproj-swap.1) · [查看本分支改动](https://github.com/xyxyx718/llama.cpp/compare/1579b02545274244eb159d204218d8dfab37baf0...482a44a1b02b6c1359f52c5df521d63527ce0aae)
+
+当显存放得下语言模型和长上下文，却放不下额外的视觉投影器时，可以给 `llama-server` 加上 `--mmproj-gpu-swap`。平时视觉投影器留在 CPU。处理图片时，服务将注意力 KV 缓存暂存到系统内存，释放计算缓冲区，在 GPU 上完成视觉编码，再把投影器移回 CPU、恢复 GPU 上的 KV 缓存。模型层无需随图片请求来回搬运。代价是额外的系统内存和数据传输时间。
+
+### 代码来源与本地修改
+
+- 基于 [ggml-org/llama.cpp b12977](https://github.com/ggml-org/llama.cpp/tree/1579b02545274244eb159d204218d8dfab37baf0)。
+- GPU swap 功能来自 [x2d7/llama-cpp-tq-mmproj-swap](https://github.com/x2d7/llama-cpp-tq-mmproj-swap) 的作者 2xd7。本分支移植了 [c2d46c9](https://github.com/x2d7/llama-cpp-tq-mmproj-swap/commit/c2d46c9c62d6448f6949abf69c47e8c5d924e079) 的 KV 缓存迁移和投影器切换，以及 [0becc3f](https://github.com/x2d7/llama-cpp-tq-mmproj-swap/commit/0becc3fe0e9548d4f7e83f07561a5e8f987d014d) 的计算缓冲区释放、多图共用一次切换和日志调整。
+- [本地适配 28b8964](https://github.com/xyxyx718/llama.cpp/commit/28b896452) 更新了 KV 缓冲区访问方式、ISWA 参数初始化和服务端请求处理代码，使补丁适配 b12977。
+- [本地修复 482a44a](https://github.com/xyxyx718/llama.cpp/commit/482a44a1b) 在释放或重载视觉上下文前，先释放每个 slot 的 `mtmd_batch` 并清空旧上下文指针，修复重复处理图片时遇到的 `mtmd.dll` 访问冲突。
+
+### Windows 快速开始
+
+解压整个 ZIP，保留 EXE 和 DLL 在同一目录。包内含 CUDA 13.5 运行库，目标架构为 **SM 8.9**。需要兼容的 NVIDIA 驱动和 Microsoft Visual C++ x64 运行库。模型和视觉投影器需自行准备。以下为单文件模型的 PowerShell 示例，请替换两个路径。
+
+```powershell
+.\llama-server.exe --list-devices
+.\llama-server.exe -m ".\model.gguf" --mmproj ".\mmproj.gguf" --mmproj-gpu-swap --ctx-size 8192 --parallel 1 --host 127.0.0.1 --port 8097
+```
+
+启动后访问 [健康检查](http://127.0.0.1:8097/health)，通过 `/v1/chat/completions` 发送图片。使用分片模型时按模型要求补充分片参数。此功能仅用于 server，请勿同时加载 draft 模型。
+
+本版在 RTX 4070 Ti SUPER 16 GB 上用 Qwen4-35B-A3B IQ2_S、BF16 mmproj、196608 上下文、Q8_0 KV 缓存验证过文本、单图、一次三图和连续四次图片请求。其他硬件和模型未验证。发布包编译时已包含 482a44a 的修复，当时尚未提交，因此 `--version` 显示 28b896452。
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
